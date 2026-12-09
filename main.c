@@ -3,6 +3,8 @@
 #include <string.h>
 #include <stddef.h>
 #include "lexer.h"
+#include "parser.h"
+#include "semantic.h"
 
 // Terminal colors (ANSI escape codes).
 #define RESET   "\x1b[0m"
@@ -112,6 +114,10 @@ size_t print_escaped_lexeme(const char *lexeme, int length) {
 
 // Print one token with lexeme first and token type second.
 void print_token(Token token) {
+
+    if (token.type == TOKEN_NEWLINE) {
+        return;
+    }
     if (token.type == TOKEN_ERROR) {
         printf(RED);
     } else {
@@ -156,29 +162,143 @@ void print_error_details(Token token) {
         lexical_error_suggestion(token.error_code));
 }
 
+// Display parser diagnostic details
+void print_parser_diagnostic_details(ParserDiagnostic diag) {
+    if (diag.is_lexical) {
+        printf(RED "\n  LEXICAL ERROR [%s]\n" RESET,
+               diag.code_str ? diag.code_str : "LEXICAL");
+    } else {
+        printf(RED "\n  SYNTAX ERROR [%s]\n" RESET, diag.code_str ? diag.code_str : "SYNTAX");
+    }
+
+    printf(WHITE "  Description : " RED "%s\n" RESET, diag.message);
+    printf(WHITE "  Location    : Line %d, Column %d (span %d)\n" RESET, diag.line, diag.column, diag.length);
+    if (diag.expected[0] != '\0') {
+        printf(WHITE "  Expected    : %s\n" RESET, diag.expected);
+    }
+    if (diag.found[0] != '\0') {
+        printf(WHITE "  Found       : %s\n" RESET, diag.found);
+    }
+    printf(WHITE "  Suggestion  : " GREEN "%s\n\n" RESET, diag.suggestion);
+}
+
+static void print_semantic_error_details(const SemanticDiagnostic *diag) {
+    printf(RED "\n  SEMANTIC ERROR [%s]\n" RESET, diag->code);
+    printf(WHITE "  Description : " RED "%s\n" RESET, diag->message);
+    printf(WHITE "  Location    : Line %d, Column %d (span %d)\n" RESET,
+           diag->line, diag->column, diag->length);
+    printf(WHITE "  Suggestion  : " GREEN "%s\n\n" RESET, diag->suggestion);
+}
+
+// Execute syntax analysis on the source file
+int run_syntax_analysis(const char *filename, const char *source) {
+    printf(WHITE
+        "============================================================\n"
+        "                   KORA SYNTAX ANALYZER                     \n"
+        "============================================================\n"
+        RESET);
+
+    printf(WHITE "Processing File: " RESET PURPLE "%s\n\n" RESET, filename);
+
+    Parser parser;
+    parser_init(&parser);
+
+    if (!parser_feed_source(&parser, source)) {
+        printf(RED "Error: Failed to process source tokens.\n" RESET);
+        parser_free(&parser);
+        return 1;
+    }
+
+    ASTNode *root = parser_parse_program(&parser);
+    SemanticResult semantic_result = {0};
+    int semantic_ok = semantic_analyze(root, &semantic_result);
+    if (!semantic_ok) {
+        printf(RED "Error: Semantic analysis failed.\n" RESET);
+    }
+
+    if (parser.diagnostic_count > 0) {
+        printf(RED "Parser reported %d diagnostic(s):\n" RESET, parser.diagnostic_count);
+        for (int i = 0; i < parser.diagnostic_count; i++) {
+            print_parser_diagnostic_details(parser.diagnostics[i]);
+        }
+    }
+    for (size_t i = 0; i < semantic_result.diagnostic_count; i++) {
+        print_semantic_error_details(&semantic_result.diagnostics[i]);
+    }
+
+    // Display summary
+    printf(GRAY
+        "------------------------------------------------------------\n"
+        RESET);
+    printf(WHITE "\nSYNTAX ANALYSIS SUMMARY\n" RESET);
+    printf(WHITE "Total AST nodes : " GREEN "%d\n" RESET, parser.ast_node_count);
+    int parser_syntax_errors = 0;
+    int parser_lexical_errors = 0;
+    for (int i = 0; i < parser.diagnostic_count; i++) {
+        if (parser.diagnostics[i].is_lexical) {
+            parser_lexical_errors++;
+        } else {
+            parser_syntax_errors++;
+        }
+    }
+    size_t total_errors = (size_t)parser.diagnostic_count +
+        semantic_result.diagnostic_count;
+    printf(WHITE "Syntax errors   : " RED "%d\n" RESET, parser_syntax_errors);
+    printf(WHITE "Lexical errors  : " RED "%d\n" RESET, parser_lexical_errors);
+    printf(WHITE "Semantic errors : " RED "%zu\n" RESET,
+           semantic_result.diagnostic_count);
+    printf(WHITE "Total errors    : " RED "%zu\n" RESET, total_errors);
+
+    if (parser.diagnostic_count == 0 &&
+        semantic_result.diagnostic_count == 0 &&
+        semantic_ok) {
+        printf(GREEN "Syntax analysis completed successfully: Syntax OK.\n" RESET);
+    } else {
+        printf(RED "Analysis completed with errors.\n" RESET);
+    }
+
+    printf(GRAY
+        "============================================================\n"
+        RESET);
+
+    int has_errors = parser.diagnostic_count > 0 ||
+        semantic_result.diagnostic_count > 0 ||
+        !semantic_ok;
+    semantic_result_free(&semantic_result);
+    parser_free(&parser);
+    return has_errors ? 1 : 0;
+}
+
 
 int main(int argc, char *argv[]) {
     printf("\n");
 
-    printf(WHITE
-        "============================================================\n"
-        "                  KORA LEXICAL ANALYZER                     \n"
-        "============================================================\n"
-        RESET);
-
     // Require a source file argument.
     if (argc < 2) {
-        printf(RED "Usage: kora.exe <source_file.kora>\n" RESET);
+        printf(RED "Usage: kora.exe [--parse] <source_file.kora>\n" RESET);
         printf(GRAY "Example: kora.exe examples/test_features.kora\n" RESET);
+        printf(GRAY "         kora.exe --parse examples/01_keywords_types.kora\n" RESET);
         return 1;
     }
 
-    if (argc > 2) {
-        printf(RED "Error: Please provide only one source file.\n" RESET);
-        return 1;
+    const char *filename = NULL;
+    int syntax_mode = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--parse") == 0 || strcmp(argv[i], "-p") == 0) {
+            syntax_mode = 1;
+        } else if (filename == NULL) {
+            filename = argv[i];
+        } else {
+            printf(RED "Error: Please provide only one source file.\n" RESET);
+            return 1;
+        }
     }
 
-    const char *filename = argv[1];
+    if (filename == NULL) {
+        printf(RED "Error: Missing source file argument.\n" RESET);
+        return 1;
+    }
 
     // Validate file extension.
     if (!has_kora_extension(filename)) {
@@ -193,6 +313,18 @@ int main(int argc, char *argv[]) {
     if (source == NULL) {
         return 1;
     }
+
+    if (syntax_mode) {
+        int result = run_syntax_analysis(filename, source);
+        free(source);
+        return result;
+    }
+
+    printf(WHITE
+        "============================================================\n"
+        "                  KORA LEXICAL ANALYZER                     \n"
+        "============================================================\n"
+        RESET);
 
     // Display the file being processed.
     printf(WHITE "Processing File: " RESET PURPLE "%s\n\n" RESET, filename);
@@ -231,7 +363,7 @@ int main(int argc, char *argv[]) {
     do {
         token = get_next_token(&lexer);
 
-        if (token.type != TOKEN_EOF) {
+        if (token.type != TOKEN_EOF && token.type != TOKEN_NEWLINE) {
             print_token(token);
             token_count++;
 
